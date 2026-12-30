@@ -1,5 +1,5 @@
 // 👇 Shu yerga o‘z Telegram botingiz havolasini yozing (masalan: https://t.me/miya_sinovi_bot)
-export const BOT_LINK = 'https://t.me/SIZNING_BOT_USERNAME';
+export const BOT_LINK = 'https://t.me/AqlSinovi_bot';
 
 // Telegram Mini App SDK adapter with graceful browser fallbacks
 
