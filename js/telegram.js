@@ -1,3 +1,6 @@
+// 👇 Shu yerga o‘z Telegram botingiz havolasini yozing (masalan: https://t.me/miya_sinovi_bot)
+export const BOT_LINK = 'https://t.me/SIZNING_BOT_USERNAME';
+
 // Telegram Mini App SDK adapter with graceful browser fallbacks
 
 const tg = typeof window !== 'undefined' && window.Telegram?.WebApp
@@ -90,18 +93,19 @@ export function haptic(type = 'light') {
 }
 
 export async function shareResult(text) {
+  const fullText = BOT_LINK ? `${text}\n\n👉 O‘ynash: ${BOT_LINK}` : text;
   try {
     if (isInsideTelegram && typeof tg.openTelegramLink === 'function') {
-      const encoded = encodeURIComponent(text);
+      const encoded = encodeURIComponent(fullText);
       tg.openTelegramLink(`https://t.me/share/url?url=&text=${encoded}`);
       return { ok: true, method: 'telegram' };
     }
     if (navigator.share) {
-      await navigator.share({ title: 'Miya Sinovi', text });
+      await navigator.share({ title: 'Miya Sinovi', text: fullText });
       return { ok: true, method: 'native' };
     }
     if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(fullText);
       return { ok: true, method: 'clipboard' };
     }
   } catch (err) {
