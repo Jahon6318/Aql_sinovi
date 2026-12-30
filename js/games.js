@@ -1,0 +1,1109 @@
+// All 6 Cognitive Mini-Games inspired by Brain Challenge 4: Breaking Limits
+// Each game mounts inside a container, manages its own rounds & cleanup, and reports results via onFinish()
+
+import { sfx } from './audio.js';
+import { haptic } from './telegram.js';
+import { ICONS, spawnFx } from './ui.js';
+
+export const GAMES_META = [
+  {
+    id: 'calc',
+    title: 'Tezkor Hisob',
+    short: 'Hisob',
+    category: 'Hisob-kitob',
+    desc: 'Misollarni tez yeching va kombo seriyasini ushlab turing.',
+    color: '#F59E0B',
+    colorDark: '#B45309',
+    soft: 'var(--cat-calc-soft)',
+    duration: 45,
+    icon: ICONS.calc,
+  },
+  {
+    id: 'memory',
+    title: 'Xotira Kataklari',
+    short: 'Xotira',
+    category: 'Xotira',
+    desc: 'Yongan kataklarni eslab qolib, xatosiz takrorlang.',
+    color: '#3B82F6',
+    colorDark: '#1D4ED8',
+    soft: 'var(--cat-memory-soft)',
+    duration: 45,
+    icon: ICONS.memory,
+  },
+  {
+    id: 'logic',
+    title: 'Mantiqiy Zanjir',
+    short: 'Mantiq',
+    category: 'Analitika',
+    desc: 'Sonlar qonuniyati va mantiqiy ketma-ketlikni toping.',
+    color: '#8B5CF6',
+    colorDark: '#6D28D9',
+    soft: 'var(--cat-logic-soft)',
+    duration: 45,
+    icon: ICONS.logic,
+  },
+  {
+    id: 'attention',
+    title: 'Ranglar Tuzog‘i',
+    short: 'Diqqat',
+    category: 'Diqqat',
+    desc: 'Shrift rangi yoki so‘z ma’nosini adashmasdan tanlang.',
+    color: '#10B981',
+    colorDark: '#047857',
+    soft: 'var(--cat-attention-soft)',
+    duration: 45,
+    icon: ICONS.attention,
+  },
+  {
+    id: 'visual',
+    title: 'Vizual Ko‘z',
+    short: 'Vizual',
+    category: 'Vizual',
+    desc: 'Farqli shaklni yoki ko‘proq nuqtali tomonni tez toping.',
+    color: '#06B6D4',
+    colorDark: '#0E7490',
+    soft: 'var(--cat-visual-soft)',
+    duration: 45,
+    icon: ICONS.visual,
+  },
+  {
+    id: 'reaction',
+    title: 'Chaqmoq Reaksiya',
+    short: 'Reaksiya',
+    category: 'Reaksiya',
+    desc: 'Yashil signal va nishonlarga chaqmoqdek tez bosing.',
+    color: '#F43F5E',
+    colorDark: '#BE123C',
+    soft: 'var(--cat-reaction-soft)',
+    duration: 40,
+    icon: ICONS.reaction,
+  },
+];
+
+export function getGameMeta(id) {
+  return GAMES_META.find((g) => g.id === id) || GAMES_META[0];
+}
+
+// Helpers
+const rand = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function uniqueOptions(answer, generator, count = 4) {
+  const set = new Set([answer]);
+  let guard = 0;
+  while (set.size < count && guard < 80) {
+    guard++;
+    const candidate = generator();
+    if (candidate !== answer && Number.isFinite(candidate) && candidate >= 0) {
+      set.add(candidate);
+    }
+  }
+  while (set.size < count) set.add(answer + set.size * 2 + 1);
+  return shuffle([...set]);
+}
+
+// Shared Game Runner Shell
+export function mountMiniGame({ container, gameId, difficulty = 'medium', durationOverride = null, labelBadge = null, onFinish }) {
+  const meta = getGameMeta(gameId);
+  const duration = durationOverride || meta.duration;
+
+  let destroyed = false;
+  let score = 0;
+  let correctCount = 0;
+  let wrongCount = 0;
+  let combo = 0;
+  let maxCombo = 0;
+  let timeLeft = duration;
+  const timers = new Set();
+
+  const later = (fn, ms) => {
+    const id = setTimeout(() => {
+      timers.delete(id);
+      if (!destroyed) fn();
+    }, ms);
+    timers.add(id);
+    return id;
+  };
+
+  const clearAllTimers = () => {
+    timers.forEach((id) => clearTimeout(id));
+    timers.clear();
+  };
+
+  container.innerHTML = `
+    <div class="game-shell fade-in">
+      <div class="game-hud">
+        <div class="hud-item">
+          <span class="hud-label">Ball</span>
+          <span class="hud-val" id="hud-score">0</span>
+        </div>
+        <div class="hud-timer" id="hud-timer">${timeLeft}s</div>
+        <div class="hud-item right">
+          <span class="hud-label">To‘g‘ri</span>
+          <span class="hud-val" id="hud-correct">0</span>
+        </div>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" id="hud-progress" style="background:${meta.color};"></div>
+      </div>
+      <div class="combo-bar">
+        <span class="stage-pill" id="stage-pill">${labelBadge || meta.category}</span>
+        <span class="combo-badge hidden" id="combo-badge">×2 Kombo</span>
+      </div>
+      <div class="game-stage" id="game-stage"></div>
+    </div>
+  `;
+
+  const scoreEl = container.querySelector('#hud-score');
+  const correctEl = container.querySelector('#hud-correct');
+  const timerEl = container.querySelector('#hud-timer');
+  const progEl = container.querySelector('#hud-progress');
+  const comboEl = container.querySelector('#combo-badge');
+  const stageEl = container.querySelector('#game-stage');
+
+  const updateHud = () => {
+    scoreEl.textContent = String(score);
+    correctEl.textContent = String(correctCount);
+    const mult = combo >= 8 ? 4 : combo >= 5 ? 3 : combo >= 3 ? 2 : 1;
+    if (combo >= 2) {
+      comboEl.textContent = `${combo} seriya · ×${mult}`;
+      comboEl.classList.remove('hidden');
+    } else {
+      comboEl.classList.add('hidden');
+    }
+  };
+
+  const flashStage = (ok) => {
+    stageEl.classList.remove('flash-ok', 'flash-bad');
+    void stageEl.offsetWidth;
+    stageEl.classList.add(ok ? 'flash-ok' : 'flash-bad');
+    later(() => stageEl.classList.remove('flash-ok', 'flash-bad'), 300);
+  };
+
+  const api = {
+    difficulty,
+    stageEl,
+    later,
+    isDestroyed: () => destroyed,
+    addCorrect(base = 80, anchor = null, customLabel = null) {
+      correctCount += 1;
+      combo += 1;
+      if (combo > maxCombo) maxCombo = combo;
+      const mult = combo >= 8 ? 4 : combo >= 5 ? 3 : combo >= 3 ? 2 : 1;
+      const pts = Math.round(base * (1 + (mult - 1) * 0.35));
+      score += pts;
+      sfx.correct(combo);
+      haptic(combo >= 5 ? 'medium' : 'light');
+      flashStage(true);
+      spawnFx(customLabel || `+${pts}`, mult >= 2 ? 'bonus' : 'ok', anchor);
+      updateHud();
+    },
+    addWrong(penalty = 0, anchor = null, customLabel = 'Xato!') {
+      wrongCount += 1;
+      combo = 0;
+      if (penalty > 0) score = Math.max(0, score - penalty);
+      sfx.wrong();
+      haptic('error');
+      flashStage(false);
+      spawnFx(customLabel, 'bad', anchor);
+      updateHud();
+    },
+  };
+
+  const finishGame = () => {
+    if (destroyed) return;
+    destroyed = true;
+    clearInterval(tickInterval);
+    clearAllTimers();
+    const total = correctCount + wrongCount;
+    const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+    onFinish({
+      gameId,
+      score,
+      correctCount,
+      wrongCount,
+      accuracy,
+      maxCombo,
+      duration,
+    });
+  };
+
+  const tickInterval = setInterval(() => {
+    if (destroyed) return;
+    timeLeft = Math.max(0, timeLeft - 1);
+    timerEl.textContent = `${timeLeft}s`;
+    const pct = (timeLeft / duration) * 100;
+    progEl.style.width = `${pct}%`;
+    if (timeLeft <= 8 && timeLeft > 0) {
+      timerEl.classList.add('urgent');
+      sfx.tick();
+    }
+    if (timeLeft <= 0) {
+      finishGame();
+    }
+  }, 1000);
+
+  // Start selected mini-game
+  const runners = {
+    calc: runCalcGame,
+    memory: runMemoryGame,
+    logic: runLogicGame,
+    attention: runAttentionGame,
+    visual: runVisualGame,
+    reaction: runReactionGame,
+  };
+  (runners[gameId] || runCalcGame)(api);
+
+  return {
+    destroy() {
+      destroyed = true;
+      clearInterval(tickInterval);
+      clearAllTimers();
+    },
+    getScore: () => score,
+  };
+}
+
+// ============================================================================
+// 1. TEZKOR HISOB (Calculation)
+// ============================================================================
+function genCalcQuestion(difficulty, round) {
+  const level = difficulty === 'easy' ? 0 : difficulty === 'hard' ? 2 : 1;
+  const maxAdd = level === 0 ? 18 : level === 1 ? 45 + round * 2 : 85 + round * 3;
+  const ops = level === 0 ? ['+', '-'] : level === 1 ? ['+', '-', '×', '÷'] : ['+', '-', '×', '÷', 'cmp'];
+  const op = pick(ops);
+
+  if (op === 'cmp') {
+    const a1 = rand(5, 22);
+    const a2 = rand(2, 9);
+    const lhs = a1 + a2;
+    const rhs = lhs + pick([-4, -2, -1, 0, 1, 2, 4]);
+    const expr = `${a1} + ${a2}  ?  ${rhs}`;
+    const answer = lhs > rhs ? '>' : lhs < rhs ? '<' : '=';
+    return { label: 'Qaysi belgi to‘g‘ri?', prompt: expr, options: ['<', '=', '>'], answer, cols: 3 };
+  }
+
+  let a, b, answer, prompt;
+  if (op === '+') {
+    a = rand(3, maxAdd);
+    b = rand(2, Math.min(35, maxAdd));
+    answer = a + b;
+    prompt = `${a} + ${b} = ?`;
+  } else if (op === '-') {
+    a = rand(10, maxAdd);
+    b = rand(2, a - 1);
+    answer = a - b;
+    prompt = `${a} − ${b} = ?`;
+  } else if (op === '×') {
+    a = rand(2, level === 2 ? 14 : 11);
+    b = rand(2, level === 2 ? 12 : 9);
+    answer = a * b;
+    prompt = `${a} × ${b} = ?`;
+  } else {
+    b = rand(2, level === 2 ? 12 : 9);
+    answer = rand(2, level === 2 ? 14 : 11);
+    a = b * answer;
+    prompt = `${a} ÷ ${b} = ?`;
+  }
+
+  const options = uniqueOptions(answer, () => answer + pick([-10, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 10]), 4);
+  return { label: 'To‘g‘ri javobni tanlang', prompt, options, answer, cols: 2 };
+}
+
+function runCalcGame(api) {
+  let round = 0;
+  const next = () => {
+    if (api.isDestroyed()) return;
+    round++;
+    const q = genCalcQuestion(api.difficulty, round);
+    let locked = false;
+
+    api.stageEl.innerHTML = `
+      <div class="question-label">${q.label}</div>
+      <div class="question-prompt">${q.prompt}</div>
+      <div class="answer-grid ${q.cols === 3 ? 'cols-3' : ''}">
+        ${q.options.map((o) => `<button type="button" class="ans-btn" data-val="${o}">${o}</button>`).join('')}
+      </div>
+    `;
+
+    api.stageEl.querySelectorAll('.ans-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (locked || api.isDestroyed()) return;
+        locked = true;
+        const val = btn.dataset.val;
+        const ok = String(val) === String(q.answer);
+        if (ok) {
+          btn.classList.add('correct');
+          api.addCorrect(85, btn);
+        } else {
+          btn.classList.add('wrong');
+          api.stageEl.querySelectorAll('.ans-btn').forEach((b) => {
+            if (String(b.dataset.val) === String(q.answer)) b.classList.add('correct');
+          });
+          api.addWrong(20, btn);
+        }
+        api.later(next, ok ? 210 : 480);
+      });
+    });
+  };
+  next();
+}
+
+// ============================================================================
+// 2. XOTIRA KATAKLARI (Spatial Memory Matrix)
+// ============================================================================
+function runMemoryGame(api) {
+  let level = api.difficulty === 'easy' ? 1 : api.difficulty === 'hard' ? 3 : 2;
+  let round = 0;
+
+  const startRound = () => {
+    if (api.isDestroyed()) return;
+    round++;
+    const gridSize = level <= 2 ? 3 : level <= 5 ? 4 : 5;
+    const total = gridSize * gridSize;
+    const targetCount = Math.min(total - 3, 2 + level);
+    const orderedMode = api.difficulty === 'hard' && round >= 2;
+    const targets = shuffle([...Array(total).keys()]).slice(0, targetCount);
+    const targetSet = new Set(targets);
+    const found = new Set();
+    let phase = 'show';
+
+    const render = (statusText) => {
+      api.stageEl.innerHTML = `
+        <div class="question-label" id="mem-status">${statusText}</div>
+        <div class="memory-grid" style="grid-template-columns:repeat(${gridSize}, 1fr);">
+          ${Array.from({ length: total }, (_, i) => `<button type="button" class="mem-cell" data-idx="${i}" disabled></button>`).join('')}
+        </div>
+        <div class="question-label" style="margin-top:8px;">
+          Daraja ${round} · <strong>${targetCount} ta katak</strong>${orderedMode ? ' (tartib bilan)' : ''}
+        </div>
+      `;
+    };
+
+    render('Eslab qoling...');
+    const cells = [...api.stageEl.querySelectorAll('.mem-cell')];
+    const statusEl = api.stageEl.querySelector('#mem-status');
+
+    if (orderedMode) {
+      targets.forEach((cellIdx, step) => {
+        api.later(() => {
+          cells[cellIdx].classList.add('lit');
+          cells[cellIdx].textContent = String(step + 1);
+          sfx.flash(step);
+          api.later(() => {
+            cells[cellIdx].classList.remove('lit');
+            cells[cellIdx].textContent = '';
+          }, 520);
+        }, 280 + step * 580);
+      });
+      const showEnd = 280 + targets.length * 580 + 260;
+      api.later(() => {
+        phase = 'play';
+        statusEl.textContent = 'Endi tartib bilan bosing!';
+        cells.forEach((c) => { c.disabled = false; });
+      }, showEnd);
+    } else {
+      api.later(() => {
+        targets.forEach((idx) => cells[idx].classList.add('lit'));
+        sfx.flash(2);
+      }, 220);
+
+      const showMs = Math.max(850, 1450 - (api.difficulty === 'hard' ? 260 : 0) + targetCount * 110);
+      api.later(() => {
+        cells.forEach((c) => {
+          c.classList.remove('lit');
+          c.disabled = false;
+        });
+        phase = 'play';
+        statusEl.textContent = `Qaysi ${targetCount} ta katak yondi?`;
+      }, 220 + showMs);
+    }
+
+    cells.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (phase !== 'play' || api.isDestroyed()) return;
+        const idx = Number(btn.dataset.idx);
+        if (found.has(idx)) return;
+
+        const expected = orderedMode ? targets[found.size] : null;
+        const ok = orderedMode ? idx === expected : targetSet.has(idx);
+
+        if (ok) {
+          found.add(idx);
+          btn.classList.add('found');
+          if (orderedMode) btn.textContent = String(found.size);
+          btn.disabled = true;
+          sfx.flash(found.size);
+          haptic('select');
+
+          if (found.size === targetCount) {
+            phase = 'done';
+            api.addCorrect(120 + level * 20, btn, `+${120 + level * 20} Zo‘r!`);
+            level = Math.min(7, level + 1);
+            api.later(startRound, 520);
+          }
+        } else {
+          phase = 'done';
+          btn.classList.add('wrong');
+          targets.forEach((tIdx) => {
+            if (!found.has(tIdx)) cells[tIdx].classList.add('missed');
+          });
+          cells.forEach((c) => { c.disabled = true; });
+          api.addWrong(25, btn, 'Adashdingiz!');
+          level = Math.max(1, level - 1);
+          api.later(startRound, 820);
+        }
+      });
+    });
+  };
+
+  startRound();
+}
+
+// ============================================================================
+// 3. MANTIQIY ZANJIR (Logic / Sequences)
+// ============================================================================
+function genLogicQuestion(difficulty) {
+  const mode = pick(difficulty === 'easy' ? ['add', 'sub', 'mul'] : ['add', 'sub', 'mul', 'step', 'alt', 'sq']);
+
+  if (mode === 'add') {
+    const start = rand(1, 20);
+    const step = rand(2, difficulty === 'easy' ? 7 : 13);
+    const seq = [0, 1, 2, 3].map((i) => start + i * step);
+    const answer = start + 4 * step;
+    return {
+      label: 'Keyingi sonni toping',
+      seq,
+      answer,
+      options: uniqueOptions(answer, () => answer + pick([-step, -2, -1, 1, 2, step, 3]), 4),
+    };
+  }
+
+  if (mode === 'sub') {
+    const step = rand(3, 11);
+    const start = rand(38, 95);
+    const seq = [0, 1, 2, 3].map((i) => start - i * step);
+    const answer = start - 4 * step;
+    return {
+      label: 'Qonuniyatni davom ettiring',
+      seq,
+      answer,
+      options: uniqueOptions(answer, () => answer + pick([-step, -3, -2, 2, 3, step]), 4),
+    };
+  }
+
+  if (mode === 'mul') {
+    const start = rand(1, 4);
+    const ratio = difficulty === 'hard' ? pick([2, 3]) : 2;
+    const seq = [0, 1, 2, 3].map((i) => start * Math.pow(ratio, i));
+    const answer = start * Math.pow(ratio, 4);
+    return {
+      label: 'Keyingi son qaysi?',
+      seq,
+      answer,
+      options: uniqueOptions(answer, () => answer + pick([-start * 4, -8, -4, 4, 8, start * 6]), 4),
+    };
+  }
+
+  if (mode === 'step') {
+    // Increasing differences: +1, +2, +3, +4...
+    const base = rand(1, 10);
+    const d0 = rand(1, 3);
+    const seq = [base];
+    for (let i = 0; i < 3; i++) seq.push(seq[seq.length - 1] + d0 + i);
+    const answer = seq[seq.length - 1] + d0 + 3;
+    return {
+      label: 'Farq oshib bormoqda — keyingisi?',
+      seq,
+      answer,
+      options: uniqueOptions(answer, () => answer + pick([-3, -2, -1, 1, 2, 3, 4]), 4),
+    };
+  }
+
+  if (mode === 'alt') {
+    // Alternating +a, -b
+    const start = rand(10, 28);
+    const a = rand(4, 9);
+    const b = rand(1, 3);
+    const seq = [start, start + a, start + a - b, start + 2 * a - b];
+    const answer = seq[3] - b;
+    return {
+      label: 'Navbatli amal — keyingisi?',
+      seq,
+      answer,
+      options: uniqueOptions(answer, () => answer + pick([-4, -2, -1, 1, 2, 4, a]), 4),
+    };
+  }
+
+  // Squares shifted
+  const offset = rand(1, 5);
+  const shift = rand(0, 3);
+  const seq = [0, 1, 2, 3].map((i) => (offset + i) * (offset + i) + shift);
+  const answer = (offset + 4) * (offset + 4) + shift;
+  return {
+    label: 'Mantiqiy qator — keyingi son?',
+    seq,
+    answer,
+    options: uniqueOptions(answer, () => answer + pick([-6, -4, -2, 2, 4, 6, 9]), 4),
+  };
+}
+
+function runLogicGame(api) {
+  const next = () => {
+    if (api.isDestroyed()) return;
+    const q = genLogicQuestion(api.difficulty);
+    let locked = false;
+
+    api.stageEl.innerHTML = `
+      <div class="question-label">${q.label}</div>
+      <div class="question-prompt seq">
+        ${q.seq.map((n) => `<span class="seq-box">${n}</span>`).join('')}
+        <span class="seq-box mystery">?</span>
+      </div>
+      <div class="answer-grid">
+        ${q.options.map((o) => `<button type="button" class="ans-btn" data-val="${o}">${o}</button>`).join('')}
+      </div>
+    `;
+
+    api.stageEl.querySelectorAll('.ans-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (locked || api.isDestroyed()) return;
+        locked = true;
+        const ok = Number(btn.dataset.val) === q.answer;
+        if (ok) {
+          btn.classList.add('correct');
+          api.addCorrect(110, btn);
+        } else {
+          btn.classList.add('wrong');
+          api.stageEl.querySelectorAll('.ans-btn').forEach((b) => {
+            if (Number(b.dataset.val) === q.answer) b.classList.add('correct');
+          });
+          api.addWrong(20, btn);
+        }
+        api.later(next, ok ? 260 : 580);
+      });
+    });
+  };
+  next();
+}
+
+// ============================================================================
+// 4. RANGLAR TUZOG‘I (Stroop Effect / Attention)
+// ============================================================================
+const STROOP_COLORS = [
+  { id: 'red', name: 'QIZIL', hex: '#EF4444' },
+  { id: 'blue', name: 'KO‘K', hex: '#2563EB' },
+  { id: 'green', name: 'YASHIL', hex: '#10B981' },
+  { id: 'yellow', name: 'SARIQ', hex: '#D97706' },
+  { id: 'purple', name: 'BINAFSHA', hex: '#7C3AED' },
+];
+
+function runAttentionGame(api) {
+  let round = 0;
+  const next = () => {
+    if (api.isDestroyed()) return;
+    round++;
+    const wordColor = pick(STROOP_COLORS);
+    const others = STROOP_COLORS.filter((c) => c.id !== wordColor.id);
+    const inkColor = pick(others);
+    const askInk = api.difficulty === 'easy'
+      ? true
+      : round % 2 === 1 ? Math.random() < 0.65 : Math.random() < 0.4;
+    const answerColor = askInk ? inkColor : wordColor;
+
+    const distractors = shuffle(STROOP_COLORS.filter((c) => c.id !== answerColor.id)).slice(0, 3);
+    const options = shuffle([answerColor, ...distractors]);
+    const useColorButtons = api.difficulty === 'hard' ? true : Math.random() < 0.35;
+    let locked = false;
+
+    api.stageEl.innerHTML = `
+      <div style="text-align:center;">
+        <span class="stroop-task-badge ${askInk ? 'ink' : 'word'}">
+          ${askInk ? 'Shrift RANGINI toping' : 'So‘z MA’NOSINI toping'}
+        </span>
+      </div>
+      <div class="stroop-word" style="color:${inkColor.hex};">${wordColor.name}</div>
+      <div class="answer-grid">
+        ${options.map((opt) => {
+          const fakeBg = useColorButtons ? pick(STROOP_COLORS).hex : null;
+          return `<button type="button" class="ans-btn ${fakeBg ? 'color-pill' : 'small-text'}" ${fakeBg ? `style="background:${fakeBg};"` : ''} data-id="${opt.id}">${opt.name}</button>`;
+        }).join('')}
+      </div>
+    `;
+
+    api.stageEl.querySelectorAll('.ans-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (locked || api.isDestroyed()) return;
+        locked = true;
+        const ok = btn.dataset.id === answerColor.id;
+        if (ok) {
+          btn.classList.add('correct');
+          api.addCorrect(85, btn);
+        } else {
+          btn.classList.add('wrong');
+          api.addWrong(25, btn);
+        }
+        api.later(next, ok ? 180 : 420);
+      });
+    });
+  };
+  next();
+}
+
+// ============================================================================
+// 5. VIZUAL KO‘Z (Odd-One-Out + Dot Count Comparison)
+// ============================================================================
+function arrowSVG(rotation, color, flipped = false) {
+  return `<svg viewBox="0 0 36 36" fill="none" style="transform:rotate(${rotation}deg) ${flipped ? 'scaleX(-1)' : ''};">
+    <path d="M18 5L29 21h-7v10h-8V21H7L18 5z" fill="${color}"/>
+  </svg>`;
+}
+
+function shapeSVG(kind, color) {
+  if (kind === 'hex') return `<svg viewBox="0 0 36 36"><polygon points="18,4 31,11 31,25 18,32 5,25 5,11" fill="${color}"/></svg>`;
+  if (kind === 'pent') return `<svg viewBox="0 0 36 36"><polygon points="18,4 32,14 27,31 9,31 4,14" fill="${color}"/></svg>`;
+  if (kind === 'circle') return `<svg viewBox="0 0 36 36"><circle cx="18" cy="18" r="13" fill="${color}"/></svg>`;
+  if (kind === 'square') return `<svg viewBox="0 0 36 36"><rect x="6" y="6" width="24" height="24" rx="5" fill="${color}"/></svg>`;
+  if (kind === 'tri') return `<svg viewBox="0 0 36 36"><polygon points="18,5 32,30 4,30" fill="${color}"/></svg>`;
+  return `<svg viewBox="0 0 36 36"><rect x="7" y="7" width="22" height="22" rx="4" transform="rotate(45 18 18)" fill="${color}"/></svg>`;
+}
+
+function renderDotsSVG(count, color) {
+  const pts = [];
+  let guard = 0;
+  while (pts.length < count && guard < 220) {
+    guard++;
+    const x = rand(14, 86);
+    const y = rand(14, 86);
+    if (pts.every((p) => Math.hypot(p.x - x, p.y - y) > 17)) {
+      pts.push({ x, y, r: rand(6, 8) });
+    }
+  }
+  return `<svg viewBox="0 0 100 100" style="width:100%;height:100%;">
+    ${pts.map((p) => `<circle cx="${p.x}" cy="${p.y}" r="${p.r}" fill="${color}"/>`).join('')}
+  </svg>`;
+}
+
+function runVisualGame(api) {
+  let round = 0;
+
+  const next = () => {
+    if (api.isDestroyed()) return;
+    round++;
+    const useDots = round % 2 === 0;
+    let locked = false;
+
+    if (useDots) {
+      const base = rand(api.difficulty === 'easy' ? 4 : 6, api.difficulty === 'hard' ? 13 : 10);
+      const diff = api.difficulty === 'hard' ? 1 : rand(1, 2);
+      const leftBigger = Math.random() < 0.5;
+      const leftCount = leftBigger ? base + diff : base;
+      const rightCount = leftBigger ? base : base + diff;
+      const color = pick(['#06B6D4', '#4F46E5', '#10B981', '#F59E0B', '#EC4899']);
+
+      api.stageEl.innerHTML = `
+        <div class="question-label">Qaysi tomonda nuqtalar KO‘PROQ?</div>
+        <div class="dots-compare">
+          <button type="button" class="dots-box" data-side="left">${renderDotsSVG(leftCount, color)}</button>
+          <button type="button" class="dots-box" data-side="right">${renderDotsSVG(rightCount, color)}</button>
+        </div>
+        <div class="question-label" style="margin-top:8px;">Tez ko‘z bilan solishtiring</div>
+      `;
+
+      api.stageEl.querySelectorAll('.dots-box').forEach((box) => {
+        box.addEventListener('click', () => {
+          if (locked || api.isDestroyed()) return;
+          locked = true;
+          const ok = (box.dataset.side === 'left') === leftBigger;
+          if (ok) {
+            box.classList.add('correct');
+            api.addCorrect(90, box);
+          } else {
+            box.classList.add('wrong');
+            api.addWrong(20, box);
+          }
+          api.later(next, ok ? 210 : 420);
+        });
+      });
+      return;
+    }
+
+    // Odd-one-out grid
+    const gridSize = api.difficulty === 'easy' ? 3 : api.difficulty === 'hard' ? (round > 3 ? 5 : 4) : (round > 4 ? 4 : 3);
+    const total = gridSize * gridSize;
+    const oddIdx = rand(0, total - 1);
+    const palette = pick(['#06B6D4', '#6366F1', '#10B981', '#F43F5E', '#F59E0B']);
+    const arrowMode = Math.random() < 0.5;
+    let normalHTML, oddHTML;
+
+    if (arrowMode) {
+      const baseRot = pick([0, 90, 180, 270]);
+      const oddRot = (baseRot + pick([90, 180, 270])) % 360;
+      normalHTML = arrowSVG(baseRot, palette);
+      oddHTML = arrowSVG(oddRot, palette);
+    } else {
+      const pair = pick([
+        ['hex', 'pent'],
+        ['square', 'diamond'],
+        ['circle', 'hex'],
+        ['tri', 'diamond'],
+      ]);
+      normalHTML = shapeSVG(pair[0], palette);
+      oddHTML = shapeSVG(pair[1], palette);
+    }
+
+    api.stageEl.innerHTML = `
+      <div class="question-label">FARQLI shaklni toping</div>
+      <div class="visual-grid" style="grid-template-columns:repeat(${gridSize}, 1fr);">
+        ${Array.from({ length: total }, (_, i) => `<button type="button" class="vis-cell" data-idx="${i}">${i === oddIdx ? oddHTML : normalHTML}</button>`).join('')}
+      </div>
+      <div class="question-label" style="margin-top:8px;">${gridSize}×${gridSize} setka</div>
+    `;
+
+    api.stageEl.querySelectorAll('.vis-cell').forEach((cell) => {
+      cell.addEventListener('click', () => {
+        if (locked || api.isDestroyed()) return;
+        locked = true;
+        const idx = Number(cell.dataset.idx);
+        const ok = idx === oddIdx;
+        if (ok) {
+          cell.classList.add('correct');
+          api.addCorrect(95, cell);
+        } else {
+          cell.classList.add('wrong');
+          const right = api.stageEl.querySelector(`.vis-cell[data-idx="${oddIdx}"]`);
+          right?.classList.add('correct');
+          api.addWrong(20, cell);
+        }
+        api.later(next, ok ? 210 : 480);
+      });
+    });
+  };
+  next();
+}
+
+// ============================================================================
+// 6. CHAQMOQ REAKSIYA (Precision Reflex + Whack Targets)
+// ============================================================================
+function runReactionGame(api) {
+  let phase = 'signal'; // alternates signal rounds & target burst
+  let signalRounds = 0;
+
+  const startSignalRound = () => {
+    if (api.isDestroyed()) return;
+    signalRounds++;
+    let state = 'wait';
+    let startAt = 0;
+
+    api.stageEl.innerHTML = `
+      <div class="question-label">Yashil rangga o‘tishi bilan bosing!</div>
+      <button type="button" class="reaction-pad wait" id="rx-pad">
+        <div class="reaction-big">Kuting...</div>
+        <div class="reaction-sub">Hozircha bosmang</div>
+      </button>
+    `;
+
+    const pad = api.stageEl.querySelector('#rx-pad');
+    const delay = rand(950, 2350);
+
+    const flipTimer = api.later(() => {
+      if (state !== 'wait' || api.isDestroyed()) return;
+      state = 'ready';
+      startAt = performance.now();
+      pad.className = 'reaction-pad ready';
+      pad.innerHTML = `
+        <div class="reaction-big">BOSING!</div>
+        <div class="reaction-sub">Tezroq!</div>
+      `;
+      sfx.flash(5);
+      haptic('medium');
+    }, delay);
+
+    pad.addEventListener('click', () => {
+      if (api.isDestroyed()) return;
+      if (state === 'wait') {
+        state = 'early';
+        clearTimeout(flipTimer);
+        pad.className = 'reaction-pad early';
+        pad.innerHTML = `
+          <div class="reaction-big">Juda erta!</div>
+          <div class="reaction-sub">Yashil rangni kuting</div>
+        `;
+        api.addWrong(25, pad, 'Erta!');
+        api.later(() => {
+          if (signalRounds % 2 === 0) startTargetBurst();
+          else startSignalRound();
+        }, 700);
+      } else if (state === 'ready') {
+        state = 'done';
+        const ms = Math.round(performance.now() - startAt);
+        const pts = ms < 240 ? 180 : ms < 340 ? 145 : ms < 460 ? 110 : 80;
+        pad.className = 'reaction-pad done';
+        pad.innerHTML = `
+          <div class="reaction-big">${ms} ms</div>
+          <div class="reaction-sub">${ms < 280 ? 'Chaqmoqdek!' : ms < 400 ? 'Juda yaxshi!' : 'Yaxshi natija!'}</div>
+        `;
+        api.addCorrect(pts, pad, `${ms} ms (+${pts})`);
+        api.later(() => {
+          if (signalRounds % 2 === 0) startTargetBurst();
+          else startSignalRound();
+        }, 680);
+      }
+    });
+  };
+
+  const startTargetBurst = () => {
+    if (api.isDestroyed()) return;
+    let hitsLeft = 6;
+    api.stageEl.innerHTML = `
+      <div class="question-label" id="arena-lbl">YASHIL nishonlarni bosing (<span id="hits-left">${hitsLeft}</span> ta) · Qizildan qoching!</div>
+      <div class="target-arena" id="target-arena"></div>
+    `;
+    const arena = api.stageEl.querySelector('#target-arena');
+    const hitsEl = api.stageEl.querySelector('#hits-left');
+    let bombTimer = null;
+
+    const spawnOne = () => {
+      if (api.isDestroyed() || hitsLeft <= 0) return;
+      arena.innerHTML = '';
+      const isBomb = Math.random() < (api.difficulty === 'hard' ? 0.34 : 0.24);
+      const x = rand(18, 82);
+      const y = rand(20, 80);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `arena-target ${isBomb ? 'bomb' : 'good'}`;
+      btn.style.left = `${x}%`;
+      btn.style.top = `${y}%`;
+      btn.textContent = isBomb ? '✕' : '●';
+      arena.appendChild(btn);
+
+      if (isBomb) {
+        bombTimer = api.later(() => {
+          if (api.isDestroyed()) return;
+          spawnOne();
+        }, 900);
+      }
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (api.isDestroyed()) return;
+        clearTimeout(bombTimer);
+        if (isBomb) {
+          api.addWrong(30, btn, 'Tuzoq!');
+          spawnOne();
+        } else {
+          hitsLeft -= 1;
+          if (hitsEl) hitsEl.textContent = String(hitsLeft);
+          api.addCorrect(65, btn);
+          if (hitsLeft <= 0) {
+            api.later(startSignalRound, 320);
+          } else {
+            spawnOne();
+          }
+        }
+      });
+    };
+
+    spawnOne();
+  };
+
+  if (phase === 'signal') startSignalRound();
+  else startTargetBurst();
+}
+
+// ============================================================================
+// SPECIAL MODE: STRESS TEST (Rapid multi-category switch under pressure)
+// ============================================================================
+export function mountStressTest({ container, difficulty = 'medium', onFinish }) {
+  const duration = 50;
+  let destroyed = false;
+  let score = 0;
+  let correctCount = 0;
+  let wrongCount = 0;
+  let timeLeft = duration;
+  let stressLevel = 35; // 0..100 pressure indicator
+  let round = 0;
+  const timers = new Set();
+
+  const later = (fn, ms) => {
+    const id = setTimeout(() => {
+      timers.delete(id);
+      if (!destroyed) fn();
+    }, ms);
+    timers.add(id);
+    return id;
+  };
+
+  container.innerHTML = `
+    <div class="game-shell fade-in">
+      <div class="game-hud">
+        <div class="hud-item">
+          <span class="hud-label">Ball</span>
+          <span class="hud-val" id="st-score">0</span>
+        </div>
+        <div class="hud-timer" id="st-timer">${timeLeft}s</div>
+        <div class="hud-item right">
+          <span class="hud-label">Bosim</span>
+          <span class="hud-val" id="st-stress" style="color:#EF4444;">35%</span>
+        </div>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" id="st-prog" style="background:linear-gradient(90deg,#10B981,#F59E0B,#EF4444);width:35%;"></div>
+      </div>
+      <div class="combo-bar">
+        <span class="stage-pill" style="background:var(--cat-reaction-soft);color:var(--cat-reaction-dark);border-color:var(--cat-reaction);">STRESS TESTI</span>
+        <span class="combo-badge hidden" id="st-kind">TEZKOR!</span>
+      </div>
+      <div class="game-stage" id="st-stage"></div>
+    </div>
+  `;
+
+  const scoreEl = container.querySelector('#st-score');
+  const timerEl = container.querySelector('#st-timer');
+  const stressEl = container.querySelector('#st-stress');
+  const progEl = container.querySelector('#st-prog');
+  const stageEl = container.querySelector('#st-stage');
+
+  const updateHud = () => {
+    scoreEl.textContent = String(score);
+    stressLevel = Math.max(5, Math.min(100, stressLevel));
+    stressEl.textContent = `${Math.round(stressLevel)}%`;
+    progEl.style.width = `${stressLevel}%`;
+  };
+
+  const finish = () => {
+    if (destroyed) return;
+    destroyed = true;
+    clearInterval(tick);
+    timers.forEach((id) => clearTimeout(id));
+    const total = correctCount + wrongCount;
+    const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+    const composurePct = Math.max(10, Math.min(100, Math.round(accuracy * 0.6 + (100 - stressLevel) * 0.4)));
+    onFinish({ score, correctCount, wrongCount, accuracy, composurePct });
+  };
+
+  const tick = setInterval(() => {
+    if (destroyed) return;
+    timeLeft = Math.max(0, timeLeft - 1);
+    stressLevel = Math.min(100, stressLevel + 1.8);
+    timerEl.textContent = `${timeLeft}s`;
+    if (timeLeft <= 10 && timeLeft > 0) {
+      timerEl.classList.add('urgent');
+      sfx.tick();
+    }
+    updateHud();
+    if (timeLeft <= 0) finish();
+  }, 1000);
+
+  const nextTask = () => {
+    if (destroyed) return;
+    round++;
+    const type = round % 3;
+    let locked = false;
+
+    if (type === 0) {
+      // Rapid math
+      const q = genCalcQuestion(difficulty, round);
+      stageEl.innerHTML = `
+        <div class="question-label">TEZ HISOBLANG!</div>
+        <div class="question-prompt">${q.prompt}</div>
+        <div class="answer-grid ${q.cols === 3 ? 'cols-3' : ''}">
+          ${q.options.map((o) => `<button type="button" class="ans-btn" data-val="${o}">${o}</button>`).join('')}
+        </div>
+      `;
+      stageEl.querySelectorAll('.ans-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (locked || destroyed) return;
+          locked = true;
+          const ok = String(btn.dataset.val) === String(q.answer);
+          handleAnswer(ok, btn);
+        });
+      });
+    } else if (type === 1) {
+      // Rapid Stroop
+      const w = pick(STROOP_COLORS);
+      const ink = pick(STROOP_COLORS.filter((c) => c.id !== w.id));
+      const askInk = Math.random() < 0.5;
+      const ans = askInk ? ink : w;
+      const opts = shuffle([ans, ...shuffle(STROOP_COLORS.filter((c) => c.id !== ans.id)).slice(0, 3)]);
+      stageEl.innerHTML = `
+        <div style="text-align:center;">
+          <span class="stroop-task-badge ${askInk ? 'ink' : 'word'}">${askInk ? 'RANGINI!' : 'SO‘ZNI!'}</span>
+        </div>
+        <div class="stroop-word" style="color:${ink.hex};">${w.name}</div>
+        <div class="answer-grid">
+          ${opts.map((o) => `<button type="button" class="ans-btn small-text" data-id="${o.id}">${o.name}</button>`).join('')}
+        </div>
+      `;
+      stageEl.querySelectorAll('.ans-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (locked || destroyed) return;
+          locked = true;
+          handleAnswer(btn.dataset.id === ans.id, btn);
+        });
+      });
+    } else {
+      // Quick odd arrow
+      const gridSize = 3;
+      const total = 9;
+      const oddIdx = rand(0, total - 1);
+      const baseRot = pick([0, 90, 180, 270]);
+      const oddRot = (baseRot + pick([90, 180])) % 360;
+      const color = pick(['#F43F5E', '#6366F1', '#10B981', '#F59E0B']);
+      stageEl.innerHTML = `
+        <div class="question-label">FARQLI STRELKANI TOPING!</div>
+        <div class="visual-grid" style="grid-template-columns:repeat(${gridSize}, 1fr);max-width:260px;">
+          ${Array.from({ length: total }, (_, i) => `<button type="button" class="vis-cell" data-idx="${i}">${arrowSVG(i === oddIdx ? oddRot : baseRot, color)}</button>`).join('')}
+        </div>
+        <div class="question-label">Bosimni pasaytiring!</div>
+      `;
+      stageEl.querySelectorAll('.vis-cell').forEach((cell) => {
+        cell.addEventListener('click', () => {
+          if (locked || destroyed) return;
+          locked = true;
+          handleAnswer(Number(cell.dataset.idx) === oddIdx, cell);
+        });
+      });
+    }
+
+    const handleAnswer = (ok, el) => {
+      if (ok) {
+        correctCount++;
+        score += 95;
+        stressLevel -= 6;
+        el.classList.add('correct');
+        sfx.correct(correctCount);
+        haptic('light');
+        spawnFx('+95', 'ok', el);
+      } else {
+        wrongCount++;
+        stressLevel += 14;
+        el.classList.add('wrong');
+        sfx.wrong();
+        haptic('error');
+        spawnFx('Xato!', 'bad', el);
+      }
+      updateHud();
+      later(nextTask, ok ? 180 : 350);
+    };
+  };
+
+  nextTask();
+
+  return {
+    destroy() {
+      destroyed = true;
+      clearInterval(tick);
+      timers.forEach((id) => clearTimeout(id));
+    },
+  };
+}
