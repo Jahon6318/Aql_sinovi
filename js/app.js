@@ -1,4 +1,4 @@
-// Main Application Controller for "Miya Sinovi" Telegram Mini App
+// Main Application Controller for "Miya Sinovi" v2.0 Telegram Mini App
 
 import {
   initTelegram,
@@ -21,17 +21,25 @@ import {
   getBrainPower,
   getWeakestCategory,
   getDailyGamesSeeded,
+  canClaimDailyReward,
+  claimDailyReward,
+  DAILY_REWARDS,
   todayKey,
   recordSingleGame,
   recordDailyWorkout,
   recordBrainTest,
   recordStressTest,
+  recordEqTest,
   normalizeScoreToPercent,
   getLast7Days,
+  getLeagueStandings,
   ACHIEVEMENTS,
-  GAME_IDS,
+  CATEGORIES,
+  CORE_RADAR_CATEGORIES,
 } from './storage.js';
 import { GAMES_META, getGameMeta, mountMiniGame, mountStressTest } from './games.js';
+import { EQ_QUESTIONS, evaluateEqResult } from './eq.js';
+import { downloadShareCard } from './sharecard.js';
 import {
   ICONS,
   coachAvatarSVG,
@@ -49,6 +57,8 @@ const btnSound = document.getElementById('btn-sound');
 const btnTheme = document.getElementById('btn-theme');
 
 let currentTab = 'home';
+let selectedCategory = 'all';
+let statsSubTab = 'overview'; // 'overview' | 'league' | 'badges'
 let activeRunner = null;
 let sessionTimer = null;
 
@@ -113,29 +123,35 @@ function setActiveNavTab(tab) {
 function getCoachTip() {
   const st = getState();
   const weakId = getWeakestCategory();
-  const weakMeta = getGameMeta(weakId);
+  const weakMeta = GAMES_META.find((g) => g.catId === weakId) || GAMES_META[0];
 
   if (st.gamesPlayed === 0) {
     return {
       mood: 'happy',
-      text: 'Xush kelibsiz! Bugun Kunlik Mashg‘ulot bilan boshlang va miya kuchingizni sinang.',
+      text: 'Miya Sinovi v2.0 ga xush kelibsiz! Endi 10 ta mini-o‘yin va EQ Testi mavjud.',
+    };
+  }
+  if (st.bestEq === null) {
+    return {
+      mood: 'think',
+      text: 'Yangi EQ Testini topshirib ko‘ring — hissiy intellekt darajangizni bilib oling!',
     };
   }
   if (st.dailyCompletedDate !== todayKey()) {
     return {
       mood: 'think',
-      text: `Kunlik mashg‘ulot sizni kutmoqda! Bugun ${weakMeta.short.toLowerCase()} yo‘nalishini kuchaytirish ayni muddao.`,
+      text: `Kunlik mashg‘ulot sizni kutmoqda! Bugun «${weakMeta.short}» yo‘nalishini kuchaytirish foydali.`,
     };
   }
   if (st.streak >= 3) {
     return {
       mood: 'wow',
-      text: `Barakalla! ${st.streak} kunlik seriya! Endi ${weakMeta.title} rekordini yangilashga urinib ko‘ring.`,
+      text: `Barakalla! ${st.streak} kunlik seriya! Reytingda yuqoriga ko‘tarilishda davom eting.`,
     };
   }
   return {
     mood: 'happy',
-    text: `Ajoyib sur’at! Keyingi mashq sifatida «${weakMeta.title}» o‘yinini tavsiya qilaman.`,
+    text: `Ajoyib sur’at! Bugungi tavsiyam: «${weakMeta.title}» mashqida rekordni yangilang.`,
   };
 }
 
@@ -168,13 +184,19 @@ function renderHome() {
   const dailyIds = getDailyGamesSeeded();
   const dailyDone = st.dailyCompletedDate === todayKey();
   const coach = getCoachTip();
+  const rewardReady = canClaimDailyReward();
+  const nextRewardXp = DAILY_REWARDS[st.rewardDayIndex % DAILY_REWARDS.length];
+  const featuredGames = [
+    ...GAMES_META.filter((g) => g.isNew),
+    ...GAMES_META.filter((g) => !g.isNew).slice(0, 2),
+  ];
 
   viewRoot.innerHTML = `
     <div class="fade-in">
       <div class="greeting-row">
         <div>
           <div class="greeting-title">Salom, ${escapeHtml(name)}!</div>
-          <div class="rank-pill">${rank.title} · ${st.xp} XP</div>
+          <div class="rank-pill">${rank.league} ligasi · ${rank.title}</div>
         </div>
         <div class="streak-chip" title="Ketma-ket kunlar">
           <span class="flame">${ICONS.flame}</span>
@@ -188,14 +210,27 @@ function renderHome() {
           <div class="mini-stat-label">Miya quvvati</div>
         </div>
         <div class="mini-stat">
-          <div class="mini-stat-value" style="color:var(--cat-attention);">${st.brainAge ? `${st.brainAge}` : '—'}</div>
+          <div class="mini-stat-value" style="color:var(--cat-attention);">${st.brainAge ? st.brainAge : '—'}</div>
           <div class="mini-stat-label">Miya yoshi</div>
         </div>
         <div class="mini-stat">
-          <div class="mini-stat-value" style="color:var(--cat-calc);">${st.gamesPlayed}</div>
-          <div class="mini-stat-label">Mashqlar</div>
+          <div class="mini-stat-value" style="color:var(--cat-calc);">${st.xp}</div>
+          <div class="mini-stat-label">Jami XP</div>
         </div>
       </div>
+
+      ${rewardReady ? `
+        <div class="reward-banner">
+          <div class="reward-left">
+            <div class="reward-icon">${ICONS.gift}</div>
+            <div>
+              <div class="reward-title">Kunlik sovg‘a tayyor!</div>
+              <div class="reward-sub">${(st.rewardDayIndex % 7) + 1}-kun bonusi: +${nextRewardXp} XP</div>
+            </div>
+          </div>
+          <button type="button" class="reward-btn" id="btn-claim-reward">Olish</button>
+        </div>
+      ` : ''}
 
       <section class="hero-card">
         <div class="hero-content">
@@ -203,9 +238,9 @@ function renderHome() {
           <h2 class="hero-title">${dailyDone ? `Kunlik natija: ${st.dailyScore}%` : 'Kunlik Mashg‘ulot'}</h2>
           <p class="hero-desc">${dailyDone
             ? 'Zo‘r! Bugungi rejani bajardingiz. Natijani yaxshilash uchun yana urinib ko‘ring.'
-            : 'Har kuni 2 daqiqalik 3 ta mini-o‘yin orqali xotira, diqqat va mantiqni charxlang.'}</p>
+            : 'Har kuni 3 ta mini-o‘yin orqali xotira, diqqat, so‘z boyligi va reaksiyani charxlang.'}</p>
           <div class="hero-pills">
-            ${dailyIds.map((id) => `<span class="hero-pill">${getGameMeta(id).short}</span>`).join('')}
+            ${dailyIds.map((id) => `<span class="hero-pill">${getGameMeta(id).title}</span>`).join('')}
           </div>
           <button type="button" class="btn btn-hero btn-block" id="btn-start-daily">
             ${ICONS.play}
@@ -225,29 +260,46 @@ function renderHome() {
       <div class="section-head">
         <h3 class="section-title">Maxsus testlar</h3>
       </div>
-      <div class="special-grid">
+      <div class="special-grid-3">
         <button type="button" class="special-card" id="btn-brain-test">
           <div class="special-icon brain">${ICONS.brain}</div>
           <div class="special-title">Miya Testi</div>
-          <div class="special-desc">6 yo‘nalish bo‘yicha Miya Yoshini aniqlang</div>
+          <div class="special-desc">${st.brainAge ? `${st.brainAge} yosh` : 'Miya yoshi'}</div>
         </button>
         <button type="button" class="special-card" id="btn-stress-test">
           <div class="special-icon stress">${ICONS.stress}</div>
-          <div class="special-title">Stress Testi</div>
-          <div class="special-desc">Bosim ostida tezlik va bosiqlik sinovi</div>
+          <div class="special-title">Stress Test</div>
+          <div class="special-desc">${st.bestStress ? `${st.bestStress}%` : 'Bosiqlik'}</div>
+        </button>
+        <button type="button" class="special-card" id="btn-eq-test">
+          <div class="special-icon eq">${ICONS.heart}</div>
+          <div class="special-title">EQ Testi</div>
+          <div class="special-desc">${st.bestEq !== null ? `${st.bestEq}%` : 'Yangi!'}</div>
         </button>
       </div>
 
       <div class="section-head">
-        <h3 class="section-title">Tezkor mashqlar</h3>
-        <button type="button" class="section-link" id="btn-see-all">Barchasi →</button>
+        <h3 class="section-title">Yangi va mashhur mashqlar</h3>
+        <button type="button" class="section-link" id="btn-see-all">Barchasi (10) →</button>
       </div>
       <div class="games-grid">
-        ${GAMES_META.map((g) => renderGameCard(g, st.bestScores[g.id] || 0)).join('')}
+        ${featuredGames.map((g) => renderGameCard(g, st.bestScores[g.id] || 0)).join('')}
       </div>
     </div>
   `;
 
+  const claimBtn = viewRoot.querySelector('#btn-claim-reward');
+  if (claimBtn) {
+    claimBtn.onclick = () => {
+      const res = claimDailyReward();
+      if (res.ok) {
+        sfx.record();
+        haptic('success');
+        showToast(`Tabriklaymiz! +${res.xp} XP kunlik sovg‘a olindi!`, 2600);
+        renderHome();
+      }
+    };
+  }
   viewRoot.querySelector('#btn-start-daily').onclick = () => {
     sfx.tap();
     haptic('light');
@@ -263,6 +315,11 @@ function renderHome() {
     haptic('light');
     openStressBriefing();
   };
+  viewRoot.querySelector('#btn-eq-test').onclick = () => {
+    sfx.tap();
+    haptic('light');
+    openEqBriefing();
+  };
   viewRoot.querySelector('#btn-see-all').onclick = () => {
     sfx.tap();
     navigateTab('games');
@@ -273,6 +330,7 @@ function renderHome() {
 function renderGameCard(g, best) {
   return `
     <button type="button" class="game-card" data-game-id="${g.id}">
+      ${g.isNew ? `<span class="new-ribbon">YANGI</span>` : ''}
       <div class="game-card-top">
         <div class="game-icon" style="background:linear-gradient(135deg, ${g.color}, ${g.colorDark});">${g.icon}</div>
         <span class="cat-chip" style="background:${g.soft};color:${g.colorDark};">${g.short}</span>
@@ -298,12 +356,15 @@ function bindGameCards() {
 }
 
 // ============================================================================
-// GAMES LIST VIEW
+// GAMES LIST VIEW (All 10 games + Category Filter)
 // ============================================================================
 function renderGamesList() {
-  setHeaderMode({ showBack: false, title: 'Barcha mashqlar', hideNav: false, gameMode: false });
+  setHeaderMode({ showBack: false, title: 'Barcha mashqlar (10)', hideNav: false, gameMode: false });
   const st = getState();
   const diff = st.settings.difficulty;
+  const filtered = selectedCategory === 'all'
+    ? GAMES_META
+    : GAMES_META.filter((g) => g.catId === selectedCategory);
 
   viewRoot.innerHTML = `
     <div class="fade-in">
@@ -313,8 +374,15 @@ function renderGamesList() {
           <button type="button" class="diff-tab ${diff === d ? 'active' : ''}" data-diff="${d}">${formatDiffLabel(d)}</button>
         `).join('')}
       </div>
+
+      <div class="filter-strip" role="tablist">
+        ${CATEGORIES.map((c) => `
+          <button type="button" class="filter-pill ${selectedCategory === c.id ? 'active' : ''}" data-cat="${c.id}">${c.short}</button>
+        `).join('')}
+      </div>
+
       <div class="games-grid">
-        ${GAMES_META.map((g) => renderGameCard(g, st.bestScores[g.id] || 0)).join('')}
+        ${filtered.map((g) => renderGameCard(g, st.bestScores[g.id] || 0)).join('')}
       </div>
     </div>
   `;
@@ -324,6 +392,14 @@ function renderGamesList() {
       sfx.tap();
       haptic('select');
       updateSettings({ difficulty: btn.dataset.diff });
+      renderGamesList();
+    };
+  });
+  viewRoot.querySelectorAll('.filter-pill').forEach((btn) => {
+    btn.onclick = () => {
+      sfx.tap();
+      haptic('select');
+      selectedCategory = btn.dataset.cat;
       renderGamesList();
     };
   });
@@ -363,8 +439,8 @@ function openGameBriefing(gameId) {
             <div class="b-meta-lbl">Rekord</div>
           </div>
           <div class="b-meta-item">
-            <div class="b-meta-val">${st.categoryPower[g.id] || 0}%</div>
-            <div class="b-meta-lbl">Ko‘rsatkich</div>
+            <div class="b-meta-val">${st.categoryPower[g.catId] || 0}%</div>
+            <div class="b-meta-lbl">${g.short}</div>
           </div>
         </div>
 
@@ -416,7 +492,7 @@ function runSingleGame(gameId) {
     difficulty: diff,
     onFinish: (result) => {
       activeRunner = null;
-      const saved = recordSingleGame(gameId, result, diff);
+      const saved = recordSingleGame(gameId, result, diff, g.title);
       if (saved.isNewRecord && result.score > 0) sfx.record();
       else sfx.finish();
       haptic('success');
@@ -480,20 +556,28 @@ function renderSingleResult(g, result, saved) {
         <button type="button" class="btn btn-primary btn-block" id="btn-retry">${ICONS.refresh}<span>Yana o‘ynash</span></button>
         <div class="btn-row">
           <button type="button" class="btn btn-secondary" id="btn-share">${ICONS.share}<span>Ulashish</span></button>
-          <button type="button" class="btn btn-secondary" id="btn-home">Bosh sahifa</button>
+          <button type="button" class="btn btn-secondary" id="btn-card">${ICONS.download}<span>Rasm karta</span></button>
         </div>
+        <button type="button" class="btn btn-secondary btn-block" id="btn-home">Bosh sahifa</button>
       </div>
     </div>
   `;
 
-  viewRoot.querySelector('#btn-retry').onclick = () => {
-    sfx.go();
-    runSingleGame(g.id);
-  };
+  viewRoot.querySelector('#btn-retry').onclick = () => { sfx.go(); runSingleGame(g.id); };
   viewRoot.querySelector('#btn-home').onclick = () => navigateTab('home');
   viewRoot.querySelector('#btn-share').onclick = () => handleShare(
     `Miya Sinovi — ${g.title}\nNatijam: ${result.score} ball (${result.accuracy}% aniqlik, ${result.maxCombo}× kombo)!\nMeni yenga olasizmi?`
   );
+  viewRoot.querySelector('#btn-card').onclick = () => handleCardDownload({
+    title: g.title,
+    bigValue: `${result.score}`,
+    subtitle: `Samaradorlik: ${saved.pct}%`,
+    stats: [
+      { label: 'To‘g‘ri', value: result.correctCount },
+      { label: 'Aniqlik', value: `${result.accuracy}%` },
+      { label: 'Max kombo', value: `${result.maxCombo}×` },
+    ],
+  });
 }
 
 // ============================================================================
@@ -509,10 +593,11 @@ function startDailyWorkout() {
 }
 
 function startBrainTest() {
+  // 1 flagship game per core cognitive category
   runPlaylist({
     mode: 'brain',
     title: 'Miya Testi',
-    gameIds: [...GAME_IDS],
+    gameIds: ['calc', 'memory', 'logic', 'attention', 'visual', 'reaction'],
     perGameSec: 20,
   });
 }
@@ -539,7 +624,6 @@ function runPlaylist({ mode, title, gameIds, perGameSec }) {
       onBack: () => confirmExitGame(() => navigateTab('home')),
     });
 
-    // Brief 2-second countdown interstitial
     let count = 2;
     viewRoot.innerHTML = `
       <div class="interstitial fade-in">
@@ -570,8 +654,9 @@ function runPlaylist({ mode, title, gameIds, perGameSec }) {
           labelBadge: `${idx + 1}/${gameIds.length} · ${g.short}`,
           onFinish: (res) => {
             activeRunner = null;
-            const normalized = normalizeScoreToPercent(gId, Math.round(res.score * (g.duration / perGameSec)), diff);
-            recordSingleGame(gId, { ...res, score: Math.round(res.score * (g.duration / perGameSec)) }, diff);
+            const scaled = Math.round(res.score * (g.duration / perGameSec));
+            const normalized = normalizeScoreToPercent(gId, scaled, diff);
+            recordSingleGame(gId, { ...res, score: scaled }, diff, g.title);
             results.push({ gameId: gId, meta: g, rawScore: res.score, pct: normalized, accuracy: res.accuracy });
             idx++;
             runNext();
@@ -604,7 +689,7 @@ function runPlaylist({ mode, title, gameIds, perGameSec }) {
               <span class="brain-age-num">${saved.brainAge}</span>
               <span class="brain-age-unit">yosh</span>
             </div>
-            <div style="font-size:13px;font-weight:700;color:var(--primary);margin-top:4px;">O‘rtacha ko‘rsatkich: ${saved.avgPct}% · +${saved.xpEarned} XP</div>
+            <div style="font-size:13px;font-weight:700;color:var(--primary);margin-top:4px;">O‘rtacha: ${saved.avgPct}% · +${saved.xpEarned} XP</div>
             <div class="result-breakdown">
               ${results.map((r) => `
                 <div class="bd-row">
@@ -616,7 +701,10 @@ function runPlaylist({ mode, title, gameIds, perGameSec }) {
             </div>
           </div>
           <div class="btn-stack">
-            <button type="button" class="btn btn-primary btn-block" id="btn-pl-share">${ICONS.share}<span>Natijani ulashish</span></button>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" id="btn-pl-share">${ICONS.share}<span>Ulashish</span></button>
+              <button type="button" class="btn btn-secondary" id="btn-pl-card">${ICONS.download}<span>Rasm karta</span></button>
+            </div>
             <div class="btn-row">
               <button type="button" class="btn btn-secondary" id="btn-pl-retry">${ICONS.refresh}<span>Qayta test</span></button>
               <button type="button" class="btn btn-secondary" id="btn-pl-home">Bosh sahifa</button>
@@ -625,8 +713,14 @@ function runPlaylist({ mode, title, gameIds, perGameSec }) {
         </div>
       `;
       viewRoot.querySelector('#btn-pl-share').onclick = () => handleShare(
-        `Miya Sinovi — Miya Testi\nMening Miya Yoshim: ${saved.brainAge} yosh!\nO‘rtacha ko‘rsatkich: ${saved.avgPct}%\nSinab ko‘ring!`
+        `Miya Sinovi — Miya Testi\nMening Miya Yoshim: ${saved.brainAge} yosh!\nO‘rtacha ko‘rsatkich: ${saved.avgPct}%`
       );
+      viewRoot.querySelector('#btn-pl-card').onclick = () => handleCardDownload({
+        title: 'Miya Testi',
+        bigValue: `${saved.brainAge} yosh`,
+        subtitle: `Miya Yoshi · O‘rtacha ${saved.avgPct}%`,
+        stats: results.slice(0, 3).map((r) => ({ label: r.meta.short, value: `${r.pct}%` })),
+      });
       viewRoot.querySelector('#btn-pl-retry').onclick = () => startBrainTest();
       viewRoot.querySelector('#btn-pl-home').onclick = () => navigateTab('home');
     } else {
@@ -651,15 +745,11 @@ function runPlaylist({ mode, title, gameIds, perGameSec }) {
               `).join('')}
             </div>
           </div>
-          <div class="coach-card">
-            <div class="coach-avatar">${coachAvatarSVG(saved.avgPct >= 70 ? 'wow' : 'happy')}</div>
-            <div>
-              <div class="coach-name">Ustoz Ziyo</div>
-              <div class="coach-text">Bugungi mashg‘ulot a’lo o‘tdi! Ertaga ham seriyani uzmay davom ettiramiz.</div>
-            </div>
-          </div>
           <div class="btn-stack">
-            <button type="button" class="btn btn-primary btn-block" id="btn-pl-share">${ICONS.share}<span>Natijani ulashish</span></button>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" id="btn-pl-share">${ICONS.share}<span>Ulashish</span></button>
+              <button type="button" class="btn btn-secondary" id="btn-pl-card">${ICONS.download}<span>Rasm karta</span></button>
+            </div>
             <button type="button" class="btn btn-secondary btn-block" id="btn-pl-home">Bosh sahifaga qaytish</button>
           </div>
         </div>
@@ -667,6 +757,12 @@ function runPlaylist({ mode, title, gameIds, perGameSec }) {
       viewRoot.querySelector('#btn-pl-share').onclick = () => handleShare(
         `Miya Sinovi — Kunlik Mashg‘ulot\nNatijam: ${saved.avgPct}% · Seriya: ${getState().streak} kun!`
       );
+      viewRoot.querySelector('#btn-pl-card').onclick = () => handleCardDownload({
+        title: 'Kunlik Mashg‘ulot',
+        bigValue: `${saved.avgPct}%`,
+        subtitle: `Seriya: ${getState().streak} kun`,
+        stats: results.map((r) => ({ label: r.meta.short, value: `${r.pct}%` })),
+      });
       viewRoot.querySelector('#btn-pl-home').onclick = () => navigateTab('home');
     }
   };
@@ -693,20 +789,11 @@ function openStressBriefing() {
       <div class="briefing-card">
         <div class="briefing-icon" style="background:linear-gradient(135deg, #F97316, #EF4444);">${ICONS.stress}</div>
         <h2 class="briefing-title">Stress Testi</h2>
-        <p class="briefing-desc">50 soniya davomida vazifalar hisob, rang va vizual idrok o‘rtasida tez almashadi. Xato bosimni oshiradi — bosiqlikni saqlang!</p>
+        <p class="briefing-desc">50 soniya davomida vazifalar hisob, rang, strelka va vizual idrok o‘rtasida tez almashadi. Xato bosimni oshiradi — bosiqlikni saqlang!</p>
         <div class="briefing-meta">
-          <div class="b-meta-item">
-            <div class="b-meta-val">50s</div>
-            <div class="b-meta-lbl">Vaqt</div>
-          </div>
-          <div class="b-meta-item">
-            <div class="b-meta-val">${st.bestStress}%</div>
-            <div class="b-meta-lbl">Eng yaxshi</div>
-          </div>
-          <div class="b-meta-item">
-            <div class="b-meta-val">3 xil</div>
-            <div class="b-meta-lbl">Rejim</div>
-          </div>
+          <div class="b-meta-item"><div class="b-meta-val">50s</div><div class="b-meta-lbl">Vaqt</div></div>
+          <div class="b-meta-item"><div class="b-meta-val">${st.bestStress}%</div><div class="b-meta-lbl">Eng yaxshi</div></div>
+          <div class="b-meta-item"><div class="b-meta-val">4 xil</div><div class="b-meta-lbl">Rejim</div></div>
         </div>
         <button type="button" class="btn btn-primary btn-block" id="btn-st-go">${ICONS.play}<span>Sinovni boshlash</span></button>
       </div>
@@ -739,13 +826,7 @@ function runStressTest() {
       sfx.record();
       haptic('success');
       notifyAchievements(saved.newlyUnlocked);
-      setHeaderMode({
-        showBack: true,
-        title: 'Stress Natijasi',
-        hideNav: true,
-        gameMode: false,
-        onBack: () => navigateTab('home'),
-      });
+      setHeaderMode({ showBack: true, title: 'Stress Natijasi', hideNav: true, gameMode: false, onBack: () => navigateTab('home') });
       viewRoot.innerHTML = `
         <div class="fade-in">
           <div class="result-card">
@@ -754,40 +835,168 @@ function runStressTest() {
             <div class="result-score-big">${res.composurePct}%</div>
             <div style="font-size:13px;font-weight:700;color:var(--primary);">+${saved.xpEarned} XP</div>
             <div class="result-grid">
-              <div class="res-stat">
-                <div class="res-stat-val">${res.score}</div>
-                <div class="res-stat-lbl">Ball</div>
-              </div>
-              <div class="res-stat">
-                <div class="res-stat-val" style="color:var(--success);">${res.correctCount}</div>
-                <div class="res-stat-lbl">To‘g‘ri</div>
-              </div>
-              <div class="res-stat">
-                <div class="res-stat-val">${res.accuracy}%</div>
-                <div class="res-stat-lbl">Aniqlik</div>
-              </div>
+              <div class="res-stat"><div class="res-stat-val">${res.score}</div><div class="res-stat-lbl">Ball</div></div>
+              <div class="res-stat"><div class="res-stat-val" style="color:var(--success);">${res.correctCount}</div><div class="res-stat-lbl">To‘g‘ri</div></div>
+              <div class="res-stat"><div class="res-stat-val">${res.accuracy}%</div><div class="res-stat-lbl">Aniqlik</div></div>
             </div>
           </div>
           <div class="btn-stack">
             <button type="button" class="btn btn-primary btn-block" id="btn-st-retry">${ICONS.refresh}<span>Qayta sinash</span></button>
             <div class="btn-row">
               <button type="button" class="btn btn-secondary" id="btn-st-share">${ICONS.share}<span>Ulashish</span></button>
-              <button type="button" class="btn btn-secondary" id="btn-st-home">Bosh sahifa</button>
+              <button type="button" class="btn btn-secondary" id="btn-st-card">${ICONS.download}<span>Rasm karta</span></button>
             </div>
+            <button type="button" class="btn btn-secondary btn-block" id="btn-st-home">Bosh sahifa</button>
           </div>
         </div>
       `;
       viewRoot.querySelector('#btn-st-retry').onclick = () => runStressTest();
       viewRoot.querySelector('#btn-st-home').onclick = () => navigateTab('home');
       viewRoot.querySelector('#btn-st-share').onclick = () => handleShare(
-        `Miya Sinovi — Stress Testi\nBosiqlik darajam: ${res.composurePct}% (${res.score} ball, ${res.accuracy}% aniqlik)!`
+        `Miya Sinovi — Stress Testi\nBosiqlik darajam: ${res.composurePct}% (${res.score} ball)!`
       );
+      viewRoot.querySelector('#btn-st-card').onclick = () => handleCardDownload({
+        title: 'Stress Testi',
+        bigValue: `${res.composurePct}%`,
+        subtitle: 'Bosiqlik darajasi',
+        stats: [
+          { label: 'Ball', value: res.score },
+          { label: 'To‘g‘ri', value: res.correctCount },
+          { label: 'Aniqlik', value: `${res.accuracy}%` },
+        ],
+      });
     },
   });
 }
 
 // ============================================================================
-// STATS VIEW
+// EQ TEST (NEW — Brain Challenge 4 Emotional Quotient)
+// ============================================================================
+function openEqBriefing() {
+  stopActiveGame();
+  const st = getState();
+  setHeaderMode({ showBack: true, title: 'EQ Testi', hideNav: true, gameMode: false, onBack: () => navigateTab('home') });
+  viewRoot.innerHTML = `
+    <div class="fade-in">
+      <div class="briefing-card">
+        <div class="briefing-icon" style="background:linear-gradient(135deg, #EC4899, #8B5CF6);">${ICONS.heart}</div>
+        <h2 class="briefing-title">EQ Testi</h2>
+        <p class="briefing-desc">8 ta hayotiy vaziyat orqali hissiy intellektingiz — bosiqlik, empatiya, muloqot va motivatsiya darajasini aniqlang.</p>
+        <div class="briefing-meta">
+          <div class="b-meta-item"><div class="b-meta-val">8 ta</div><div class="b-meta-lbl">Savol</div></div>
+          <div class="b-meta-item"><div class="b-meta-val">${st.bestEq !== null ? `${st.bestEq}%` : '—'}</div><div class="b-meta-lbl">Eng yaxshi</div></div>
+          <div class="b-meta-item"><div class="b-meta-val">~2 daq</div><div class="b-meta-lbl">Vaqt</div></div>
+        </div>
+        <button type="button" class="btn btn-primary btn-block" id="btn-eq-start">${ICONS.play}<span>Testni boshlash</span></button>
+      </div>
+    </div>
+  `;
+  viewRoot.querySelector('#btn-eq-start').onclick = () => {
+    sfx.go();
+    haptic('medium');
+    runEqTest();
+  };
+}
+
+function runEqTest() {
+  let idx = 0;
+  const answers = [];
+
+  const renderStep = () => {
+    if (idx >= EQ_QUESTIONS.length) {
+      const evaluated = evaluateEqResult(answers);
+      const saved = recordEqTest(evaluated.overall, evaluated.profile);
+      sfx.record();
+      haptic('success');
+      notifyAchievements(saved.newlyUnlocked);
+      setHeaderMode({ showBack: true, title: 'EQ Natijasi', hideNav: true, gameMode: false, onBack: () => navigateTab('home') });
+      viewRoot.innerHTML = `
+        <div class="fade-in">
+          <div class="result-card">
+            <div class="result-record-badge">💜 ${evaluated.profile}</div>
+            <div style="font-size:12px;font-weight:800;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.06em;">Hissiy Intellekt (EQ)</div>
+            <div class="result-score-big">${evaluated.overall}%</div>
+            <div style="font-size:13px;font-weight:700;color:var(--primary);">+${saved.xpEarned} XP</div>
+            <div class="result-breakdown">
+              ${evaluated.breakdown.map((b) => `
+                <div class="bd-row">
+                  <span class="bd-name">${b.label}</span>
+                  <div class="bd-bar-wrap"><div class="bd-bar" style="width:${b.pct}%;background:${b.color};"></div></div>
+                  <span class="bd-val">${b.pct}%</span>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+          <div class="coach-card">
+            <div class="coach-avatar">${coachAvatarSVG(evaluated.overall >= 70 ? 'wow' : 'happy')}</div>
+            <div>
+              <div class="coach-name">Ustoz Ziyo</div>
+              <div class="coach-text">${evaluated.advice}</div>
+            </div>
+          </div>
+          <div class="btn-stack">
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" id="btn-eq-share">${ICONS.share}<span>Ulashish</span></button>
+              <button type="button" class="btn btn-secondary" id="btn-eq-card">${ICONS.download}<span>Rasm karta</span></button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-block" id="btn-eq-home">Bosh sahifa</button>
+          </div>
+        </div>
+      `;
+      viewRoot.querySelector('#btn-eq-share').onclick = () => handleShare(
+        `Miya Sinovi — EQ Testi\nNatijam: ${evaluated.overall}% (${evaluated.profile})!`
+      );
+      viewRoot.querySelector('#btn-eq-card').onclick = () => handleCardDownload({
+        title: 'EQ Testi',
+        bigValue: `${evaluated.overall}%`,
+        subtitle: evaluated.profile,
+        stats: evaluated.breakdown.slice(0, 3).map((b) => ({ label: b.label, value: `${b.pct}%` })),
+      });
+      viewRoot.querySelector('#btn-eq-home').onclick = () => navigateTab('home');
+      return;
+    }
+
+    const q = EQ_QUESTIONS[idx];
+    const pct = Math.round(((idx + 1) / EQ_QUESTIONS.length) * 100);
+    setHeaderMode({
+      showBack: true,
+      title: `EQ Testi (${idx + 1}/${EQ_QUESTIONS.length})`,
+      hideNav: true,
+      gameMode: false,
+      onBack: () => confirmExitGame(() => navigateTab('home')),
+    });
+
+    viewRoot.innerHTML = `
+      <div class="fade-in">
+        <div class="progress-track" style="margin-bottom:14px;">
+          <div class="progress-fill" style="width:${pct}%;background:linear-gradient(90deg,#EC4899,#8B5CF6);"></div>
+        </div>
+        <div class="eq-card">
+          <div class="question-label" style="text-align:left;margin:0;">${idx + 1}-vaziyat</div>
+          <div class="eq-question">${q.q}</div>
+          <div class="eq-options">
+            ${q.options.map((opt, oIdx) => `<button type="button" class="eq-opt-btn" data-opt="${oIdx}">${opt.text}</button>`).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+
+    viewRoot.querySelectorAll('.eq-opt-btn').forEach((btn) => {
+      btn.onclick = () => {
+        sfx.tap();
+        haptic('select');
+        answers.push(Number(btn.dataset.opt));
+        idx++;
+        renderStep();
+      };
+    });
+  };
+
+  renderStep();
+}
+
+// ============================================================================
+// STATS VIEW (3 sub-tabs: Statistika | Reyting | Yutuqlar)
 // ============================================================================
 function renderStats() {
   setHeaderMode({ showBack: false, title: 'Natijalar', hideNav: false, gameMode: false });
@@ -797,40 +1006,34 @@ function renderStats() {
   const days = getLast7Days();
   const maxDayGames = Math.max(1, ...days.map((d) => d.games));
   const unlockedCount = st.achievements.length;
+  const standings = getLeagueStandings(getDisplayName(), st.xp);
 
-  viewRoot.innerHTML = `
-    <div class="fade-in">
+  let bodyHTML = '';
+
+  if (statsSubTab === 'overview') {
+    bodyHTML = `
       <div class="stats-strip">
-        <div class="mini-stat">
-          <div class="mini-stat-value" style="color:var(--primary);">${power}%</div>
-          <div class="mini-stat-label">Miya quvvati</div>
-        </div>
-        <div class="mini-stat">
-          <div class="mini-stat-value" style="color:var(--cat-attention);">${st.brainAge ? st.brainAge : '—'}</div>
-          <div class="mini-stat-label">Miya yoshi</div>
-        </div>
-        <div class="mini-stat">
-          <div class="mini-stat-value" style="color:var(--cat-reaction);">${st.bestStress}%</div>
-          <div class="mini-stat-label">Bosiqlik</div>
-        </div>
+        <div class="mini-stat"><div class="mini-stat-value" style="color:var(--primary);">${power}%</div><div class="mini-stat-label">Miya quvvati</div></div>
+        <div class="mini-stat"><div class="mini-stat-value" style="color:var(--cat-attention);">${st.brainAge || '—'}</div><div class="mini-stat-label">Miya yoshi</div></div>
+        <div class="mini-stat"><div class="mini-stat-value" style="color:#EC4899;">${st.bestEq !== null ? `${st.bestEq}%` : '—'}</div><div class="mini-stat-label">EQ ball</div></div>
       </div>
 
       <div class="chart-card">
         <div class="section-head" style="margin-top:0;">
-          <h3 class="section-title">Daraja: ${rank.title}</h3>
+          <h3 class="section-title">${rank.league} · ${rank.title}</h3>
           <span style="font-size:12px;font-weight:800;color:var(--primary);">${st.xp} XP</span>
         </div>
         <div class="progress-track" style="margin-bottom:6px;">
           <div class="progress-fill" style="width:${nextRank ? Math.min(100, Math.round(((st.xp - rank.minXp) / (nextRank.minXp - rank.minXp)) * 100)) : 100}%;"></div>
         </div>
         <div style="font-size:12px;color:var(--text-muted);font-weight:600;">
-          ${nextRank ? `Keyingi daraja («${nextRank.title}») gacha ${nextRank.minXp - st.xp} XP qoldi.` : 'Eng yuqori darajadasiz!'}
+          ${nextRank ? `«${nextRank.title}» darajasigacha ${nextRank.minXp - st.xp} XP qoldi.` : 'Eng yuqori darajadasiz!'}
         </div>
       </div>
 
       <div class="chart-card">
         <h3 class="section-title" style="margin-bottom:4px;">Kategoriyalar muvozanati</h3>
-        <div class="radar-wrap">${buildRadarSVG(GAMES_META, st.categoryPower)}</div>
+        <div class="radar-wrap">${buildRadarSVG(CORE_RADAR_CATEGORIES, st.categoryPower)}</div>
       </div>
 
       <div class="chart-card">
@@ -852,8 +1055,46 @@ function renderStats() {
         </div>
       </div>
 
-      <div class="section-head">
-        <h3 class="section-title">Yutuqlar</h3>
+      ${st.recentRuns.length > 0 ? `
+        <div class="chart-card">
+          <h3 class="section-title" style="margin:0 0 10px;">Oxirgi urinishlar</h3>
+          ${st.recentRuns.slice(0, 5).map((r) => `
+            <div class="recent-row">
+              <strong>${escapeHtml(r.title)}</strong>
+              <span style="color:var(--primary);font-weight:800;">${r.score} ball · ${r.accuracy}%</span>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+    `;
+  } else if (statsSubTab === 'league') {
+    const myRank = standings.find((s) => s.isMe)?.rank || standings.length;
+    bodyHTML = `
+      <div class="result-card" style="padding:14px 16px;">
+        <div style="font-size:12px;font-weight:800;color:var(--text-muted);text-transform:uppercase;">O‘zbekiston Virtual Ligasi</div>
+        <div class="result-score-big" style="font-size:38px;">#${myRank} o‘rin</div>
+        <div style="font-size:12px;color:var(--text-muted);font-weight:600;">Oflayn rejimda namuna raqiblar bilan taqqoslanadi.</div>
+      </div>
+      <div class="league-list">
+        ${standings.map((p) => `
+          <div class="league-row ${p.isMe ? 'is-me' : ''} ${p.rank <= 3 ? `top-${p.rank}` : ''}">
+            <div class="league-rank">${p.rank}</div>
+            <div class="league-info">
+              <div class="league-name">${escapeHtml(p.name)} ${p.isMe ? '(Siz)' : ''}</div>
+              <div class="league-tag">${p.tag} ligasi</div>
+            </div>
+            <div class="league-xp">${p.xp} XP</div>
+          </div>
+        `).join('')}
+      </div>
+      <button type="button" class="btn btn-primary btn-block" id="btn-invite-friend" style="margin-top:12px;">
+        ${ICONS.share}<span>Do‘stlarni chaqirish</span>
+      </button>
+    `;
+  } else {
+    bodyHTML = `
+      <div class="section-head" style="margin-top:0;">
+        <h3 class="section-title">Ochilgan yutuqlar</h3>
         <span style="font-size:12px;font-weight:800;color:var(--primary);">${unlockedCount}/${ACHIEVEMENTS.length}</span>
       </div>
       <div class="achievements-grid">
@@ -870,8 +1111,35 @@ function renderStats() {
           `;
         }).join('')}
       </div>
+    `;
+  }
+
+  viewRoot.innerHTML = `
+    <div class="fade-in">
+      <div class="diff-tabs" style="margin-bottom:14px;">
+        <button type="button" class="diff-tab ${statsSubTab === 'overview' ? 'active' : ''}" data-sub="overview">Statistika</button>
+        <button type="button" class="diff-tab ${statsSubTab === 'league' ? 'active' : ''}" data-sub="league">Reyting</button>
+        <button type="button" class="diff-tab ${statsSubTab === 'badges' ? 'active' : ''}" data-sub="badges">Yutuqlar</button>
+      </div>
+      ${bodyHTML}
     </div>
   `;
+
+  viewRoot.querySelectorAll('[data-sub]').forEach((btn) => {
+    btn.onclick = () => {
+      sfx.tap();
+      haptic('select');
+      statsSubTab = btn.dataset.sub;
+      renderStats();
+    };
+  });
+
+  const invBtn = viewRoot.querySelector('#btn-invite-friend');
+  if (invBtn) {
+    invBtn.onclick = () => handleShare(
+      `Men «Miya Sinovi» o‘zbekcha aqliy mashq o‘yinida ${st.xp} XP to‘pladim (${rank.league} ligasi)!\nSen meni yenga olasanmi? 🧠🔥`
+    );
+  }
 }
 
 // ============================================================================
@@ -888,7 +1156,7 @@ function renderSettings() {
         <div class="setting-row" style="flex-direction:column;align-items:stretch;">
           <div>
             <div class="setting-title">O‘yinchi ismi</div>
-            <div class="setting-desc">${tgUser ? `Telegram profilingizdan olindi: ${escapeHtml(tgUser.firstName)}` : 'O‘yin ichida sizga shu ism bilan murojaat qilinadi'}</div>
+            <div class="setting-desc">${tgUser ? `Telegram profilingizdan olindi: ${escapeHtml(tgUser.firstName)}` : 'O‘yin va natija kartalarida ko‘rinadi'}</div>
           </div>
           <div style="display:flex;gap:8px;margin-top:8px;">
             <input type="text" id="input-name" class="text-input" maxlength="28" value="${escapeHtml(st.playerName || tgUser?.firstName || '')}" placeholder="Ismingizni kiriting" />
@@ -941,30 +1209,26 @@ function renderSettings() {
       </div>
 
       <div style="text-align:center;font-size:12px;color:var(--text-soft);font-weight:600;margin-top:8px;">
-        Miya Sinovi v1.0 · ${isTelegramApp() ? 'Telegram Mini App' : 'Brauzer ko‘rinishi'}
+        Miya Sinovi v2.0 · 10 mini-o‘yin · ${isTelegramApp() ? 'Telegram Mini App' : 'Brauzer ko‘rinishi'}
       </div>
     </div>
   `;
 
   viewRoot.querySelector('#btn-save-name').onclick = () => {
-    const val = viewRoot.querySelector('#input-name').value;
-    setPlayerName(val);
+    setPlayerName(viewRoot.querySelector('#input-name').value);
     sfx.tap();
     showToast('Ism saqlandi!');
   };
-
   viewRoot.querySelector('#sw-sound').onchange = (e) => {
     updateSettings({ sound: e.target.checked });
     applyAudioAndHaptics();
     if (e.target.checked) sfx.tap();
   };
-
   viewRoot.querySelector('#sw-haptic').onchange = (e) => {
     updateSettings({ haptics: e.target.checked });
     applyAudioAndHaptics();
     haptic('light');
   };
-
   viewRoot.querySelectorAll('[data-theme-pref]').forEach((btn) => {
     btn.onclick = () => {
       updateSettings({ theme: btn.dataset.themePref });
@@ -973,7 +1237,6 @@ function renderSettings() {
       renderSettings();
     };
   });
-
   viewRoot.querySelector('#btn-reset').onclick = () => {
     openModal({
       title: 'Natijalarni tozalash',
@@ -1013,6 +1276,16 @@ async function handleShare(text) {
     showToast('Natija nusxalandi! Endi ulashishingiz mumkin.');
   } else if (!res.ok && res.method !== 'cancel') {
     showToast('Ulashish imkoni bo‘lmadi');
+  }
+}
+
+async function handleCardDownload(opts) {
+  sfx.tap();
+  try {
+    await downloadShareCard({ ...opts, playerName: getDisplayName() });
+    showToast('Natija kartasi tayyor!');
+  } catch {
+    showToast('Karta yaratishda xatolik');
   }
 }
 

@@ -1,0 +1,17 @@
+{
+  "name": "Miya Sinovi — Aqliy Mashq",
+  "short_name": "Miya Sinovi",
+  "description": "O‘zbekcha aqliy mashq va miya rivojlantiruvchi Telegram Mini App",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0F1424",
+  "theme_color": "#4F46E5",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
